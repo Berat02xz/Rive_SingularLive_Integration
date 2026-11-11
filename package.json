@@ -5,7 +5,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs",
-    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=\"**/RiveLink/source/output.html\" --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 tests/*.test.mjs"
+    "test": "node --test tests/widget.test.mjs",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=\"**/RiveLink/source/output.html\" --test-coverage-lines=90 --test-coverage-branches=80 --test-coverage-functions=90 tests/widget.test.mjs"
   }
 }

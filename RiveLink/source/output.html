@@ -51,9 +51,8 @@
       defaultVMName: "",
       globalViewModelNames: [],
       _findVMNameForInstance: null,
-      referencedFontAssets: Object.create(null),  // fieldId → { asset, assetName }
       dataBoundFontProperties: Object.create(null), // fieldId → { accessor, propertyName, path }
-      metricFontData: Object.create(null),        // fieldId → { family, weight, subset }
+      metricFontData: Object.create(null),        // fieldId → { family, weight, style, subset }
       _fontApplyGeneration: Object.create(null),  // fieldId → latest async apply generation
       fallbackFontWrappers: [],  // decoded fonts retained by RiveFont callback
       fallbackFontRuntime: null,
@@ -64,8 +63,8 @@
         "Contain", "Cover", "Fill", "FitWidth", "FitHeight", "ScaleDown", "Layout", "None",
       ],
       runtimeSources: {
-        webgl2: "https://unpkg.com/@rive-app/webgl2@2.49.1/rive.js",
-        canvas: "https://unpkg.com/@rive-app/canvas@2.49.1/rive.js",
+        webgl2: "https://unpkg.com/@rive-app/webgl2@2.50.0/rive.js",
+        canvas: "https://unpkg.com/@rive-app/canvas@2.50.0/rive.js",
       },
     };
 
@@ -77,17 +76,51 @@
       return str.replace(/[^a-zA-Z0-9]/g, "");
     }
 
+    function stableIdHash(value) {
+      let hash = 2166136261;
+      for (let i = 0; i < value.length; i++) {
+        hash ^= value.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      return (hash >>> 0).toString(36);
+    }
+
+    function globalViewModelFieldId(viewModelName, propertyPath) {
+      return toAlphanumericId(`${viewModelName}/${propertyPath}`);
+    }
+
+    function globalViewModelGroupId(viewModelName) {
+      return `riveglobal${toAlphanumericId(viewModelName)}${stableIdHash(viewModelName)}group`;
+    }
+
+    function assignPropertyFieldIds(properties, occupiedIds) {
+      // Sort paths without locale rules so discovery order cannot swap targets.
+      const entries = Object.entries(properties).filter(([, prop]) => !prop.internal)
+        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      // A real "title2" must keep its ID ahead of a duplicate "title".
+      const naturalIds = new Set(entries.map(([, prop]) => prop.fieldId || "riveproperty"));
+      for (const [, prop] of entries) {
+        const base = prop.fieldId || "riveproperty";
+        let candidate = base;
+        let suffix = 2;
+        while (occupiedIds.has(candidate) || (candidate !== base && naturalIds.has(candidate))) {
+          candidate = `${base}${suffix++}`;
+        }
+        prop.fieldId = candidate;
+        occupiedIds.add(candidate);
+      }
+    }
+
     const reservedFieldIds = ["riveartboard", "rivestatemachineselect", "rive_file_url", "rive_layout", "rive_renderer", "show_fps"];
 
-    function registerReferencedAsset(registry, fieldId, asset) {
+    function registerReferencedAudioAsset(fieldId, asset) {
+      const registry = widgetState.referencedAudioAssets;
       const existing = registry[fieldId];
-      const otherRegistry = registry === widgetState.referencedFontAssets
-        ? widgetState.referencedAudioAssets : widgetState.referencedFontAssets;
       const propertyCollision = widgetState.riveReady && Object.entries(widgetState.riveProps)
         .some(([name, prop]) => !prop.internal && (prop.fieldId || toAlphanumericId(name)) === fieldId);
-      if (!fieldId || reservedFieldIds.includes(fieldId) || otherRegistry[fieldId] ||
+      if (!fieldId || reservedFieldIds.includes(fieldId) ||
           (existing && existing.assetName !== asset.name) || propertyCollision) {
-        console.error("[RiveWidget] Referenced asset field ID collision; rename the asset or property", { fieldId, assetName: asset.name });
+        console.error("[RiveWidget] Referenced audio field ID collision; rename the asset or property", { fieldId, assetName: asset.name });
         return false;
       }
       registry[fieldId] = { asset, assetName: asset.name, fieldId };
@@ -166,39 +199,20 @@
       "700": "Bold", "800": "ExtraBold", "900": "Black",
     };
 
-    function fontAssetFieldId(assetName) {
-      const base = assetName.replace(/\.[^.]+$/, "");
-      return toAlphanumericId(base);
-    }
-
-    function stableIdHash(value) {
-      let hash = 2166136261;
-      for (let i = 0; i < value.length; i++) {
-        hash ^= value.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-      }
-      return (hash >>> 0).toString(36);
-    }
-
-    function globalViewModelFieldId(viewModelName, propertyPath) {
-      return toAlphanumericId(`${viewModelName}/${propertyPath}`);
-    }
-
-    function globalViewModelGroupId(viewModelName) {
-      return `riveglobal${toAlphanumericId(viewModelName)}${stableIdHash(viewModelName)}group`;
-    }
-
-    function parseFontFamilyFromAsset(assetName) {
-      let name = assetName.replace(/\.[^.]+$/, "").replace(/\[.*?\]/g, "").trim();
-      const lastDash = name.lastIndexOf("-");
-      const familyPart = lastDash > 0 ? name.substring(0, lastDash) : name;
-      return familyPart.replace(/([A-Z])/g, " $1").trim().replace(/\s+/g, " ");
+    function normalizeMetricFontData(fontData) {
+      return {
+        family: fontData.family,
+        weight: String(fontData.weight != null ? fontData.weight : "400"),
+        style: typeof fontData.style === "string" && fontData.style.trim().toLowerCase() === "italic" ? "italic" : "normal",
+        subset: fontData.subset != null ? fontData.subset : "auto",
+      };
     }
 
     const GFKey = "AIzaSyBMre41OpN9ISDJQaZFMp6YmyhlUJV8MfE";
 
-    async function fetchGoogleFontBytes(family, weight) {
+    async function fetchGoogleFontBytes(family, weight, style) {
       const weightStr = String(weight);
+      const italic = style === "italic";
 
       // Method 1: Google Fonts API
       try {
@@ -208,8 +222,9 @@
           const data = await res.json();
           const item = data.items && data.items[0];
           if (item && item.files) {
-            const weightKey = weightStr === "400" ? "regular" : weightStr;
-            const fontUrl = item.files[weightKey] || item.files["regular"];
+            const variant = italic ? (weightStr === "400" ? "italic" : `${weightStr}italic`)
+              : weightStr === "400" ? "regular" : weightStr;
+            const fontUrl = item.files[variant] || (!italic && item.files.regular);
             if (fontUrl) {
               // The Developer API may return http:// URLs; force HTTPS inside Singular.
               const fontRes = await fetch(fontUrl.replace(/^http:/, "https:"));
@@ -222,7 +237,8 @@
       } catch { }
 
       // Method 2: GitHub raw fallback
-      const styleName = WEIGHT_TO_STYLE_NAME[weightStr] || "Regular";
+      const weightName = WEIGHT_TO_STYLE_NAME[weightStr] || "Regular";
+      const styleName = italic ? (weightStr === "400" ? "Italic" : `${weightName}Italic`) : weightName;
       const familyCamel = family.replace(/\s+/g, "");
       const fontId = family.toLowerCase().replace(/\s+/g, "");
       const BASE = "https://raw.githubusercontent.com/google/fonts/main";
@@ -240,20 +256,20 @@
         } catch { /* try next candidate */ }
       }
 
-      throw new Error(`No TTF found for "${family}" wght ${weightStr} via API or GitHub`);
+      throw new Error(`No TTF found for "${family}" weight ${weightStr} style ${style} via API or GitHub`);
     }
 
     async function resolveFontBytes(metricData) {
-      const family = metricData.family;
-      const weight = String(metricData.weight != null ? metricData.weight : "400");
-      const subset = metricData.subset != null ? metricData.subset : "auto";
-      const cacheKey = `${family}|${weight}|${subset}`;
+      const { family, weight, style, subset } = normalizeMetricFontData(metricData);
+      const cacheKey = `${family}|${weight}|${style}|${subset}`;
 
       if (!fontBytesCache.has(cacheKey)) {
         const request = (async () => {
           try {
-            return await fetchGoogleFontBytes(family, weight);
-          } catch {
+            return await fetchGoogleFontBytes(family, weight, style);
+          } catch (error) {
+            // An upright fallback would silently discard the requested italic.
+            if (style === "italic") throw error;
             return fetchFallbackFontBytes();
           }
         })();
@@ -266,46 +282,46 @@
     }
 
     async function fetchAndApplyFont(fieldId) {
-      const fontInfo = widgetState.referencedFontAssets[fieldId];
       const boundInfo = widgetState.dataBoundFontProperties[fieldId];
-      if ((!fontInfo || !fontInfo.asset) && (!boundInfo || !boundInfo.accessor)) return;
+      if (!boundInfo || !boundInfo.accessor) return;
 
       const metricData = widgetState.metricFontData[fieldId];
       if (!metricData || !metricData.family) return;
 
-      const capturedAsset = fontInfo ? fontInfo.asset : null;
-      const capturedAccessor = boundInfo ? boundInfo.accessor : null;
+      const capturedAccessor = boundInfo.accessor;
       const applyGeneration = (widgetState._fontApplyGeneration[fieldId] || 0) + 1;
       widgetState._fontApplyGeneration[fieldId] = applyGeneration;
 
       let bytes;
       try {
         bytes = await resolveFontBytes(metricData);
-      } catch {
+      } catch (error) {
+        console.warn("[RiveWidget:font] font load failed; keeping the current font", { fieldId, ...metricData, error });
         return;
       }
 
       let decoded = null;
       try {
         decoded = await window.rive.decodeFont(bytes);
-      } catch {
+      } catch (error) {
+        console.warn("[RiveWidget:font] font decode failed; keeping the current font", { fieldId, ...metricData, error });
         return;
       }
 
-      if (!decoded) return;
+      if (!decoded) {
+        console.warn("[RiveWidget:font] font decode returned no font", { fieldId, ...metricData });
+        return;
+      }
       try {
         if (widgetState._fontApplyGeneration[fieldId] !== applyGeneration) return;
-
-        const liveAssetInfo = widgetState.referencedFontAssets[fieldId];
-        if (capturedAsset && liveAssetInfo && liveAssetInfo.asset === capturedAsset) {
-          capturedAsset.setFont(decoded);
-        }
 
         const liveBoundInfo = widgetState.dataBoundFontProperties[fieldId];
         if (capturedAccessor && liveBoundInfo && liveBoundInfo.accessor === capturedAccessor) {
           capturedAccessor.value = decoded;
         }
-      } catch { } finally {
+      } catch (error) {
+        console.warn("[RiveWidget:font] font assignment failed", { fieldId, ...metricData, error });
+      } finally {
         decoded.unref();
       }
     }
@@ -489,7 +505,6 @@
           if (widgetState.r) widgetState.r.cleanup();
           widgetState.r = null;
           widgetState.riveReady = false;
-          widgetState.referencedFontAssets = Object.create(null);
           widgetState.dataBoundFontProperties = Object.create(null);
           widgetState.referencedAudioAssets = Object.create(null);
           releaseRiveGlyphFallbackFonts();
@@ -935,50 +950,13 @@
       }
 
       const props = { ...globalProps, ...normalProps };
-      const idCounts = new Map();
-      const reservedIds = new Set([
-        ...reservedFieldIds,
-        ...Object.values(widgetState.referencedFontAssets).map(asset => asset.fieldId),
-        ...Object.values(widgetState.referencedAudioAssets).map(asset => asset.fieldId),
-      ]);
-      for (const prop of Object.values(normalProps)) {
-        if (!prop.internal) idCounts.set(prop.fieldId, (idCounts.get(prop.fieldId) || 0) + 1);
-      }
-      const usedIds = new Set([...reservedIds, ...idCounts.keys()]);
-      for (const [name, prop] of Object.entries(normalProps)) {
-        if (prop.internal) continue;
-        if (idCounts.get(prop.fieldId) > 1 || reservedIds.has(prop.fieldId) || !prop.fieldId) {
-          const base = prop.fieldId || "riveproperty";
-          const qualifiedPath = `${prop.rootVMName}:${name}`;
-          let candidate = `${base}${stableIdHash(qualifiedPath)}`;
-          let suffix = 0;
-          while (usedIds.has(candidate)) candidate = `${base}${stableIdHash(`${qualifiedPath}:${++suffix}`)}`;
-          prop.fieldId = candidate;
-          usedIds.add(candidate);
-        }
-      }
-
       const occupiedIds = new Set([
-        ...reservedIds,
-        ...Object.values(normalProps).filter(prop => !prop.internal).map(prop => prop.fieldId),
-        ...Object.values(widgetState.referencedFontAssets).map(asset => asset.fieldId),
+        ...reservedFieldIds,
         ...Object.values(widgetState.referencedAudioAssets).map(asset => asset.fieldId),
       ]);
-      const globalIdCounts = new Map();
-      for (const prop of Object.values(globalProps)) {
-        if (!prop.internal) globalIdCounts.set(prop.fieldId, (globalIdCounts.get(prop.fieldId) || 0) + 1);
-      }
-      for (const [name, prop] of Object.entries(globalProps)) {
-        if (prop.internal) continue;
-        if (!prop.fieldId || globalIdCounts.get(prop.fieldId) > 1 || occupiedIds.has(prop.fieldId)) {
-          console.error("[RiveWidget] Global field ID collision; rename the View Model or property", {
-            fieldId: prop.fieldId, viewModel: prop.globalViewModelName, path: prop.path,
-          });
-          delete props[name];
-          continue;
-        }
-        occupiedIds.add(prop.fieldId);
-      }
+      // Artboard controls take priority over globals when their base IDs collide.
+      assignPropertyFieldIds(normalProps, occupiedIds);
+      assignPropertyFieldIds(globalProps, occupiedIds);
 
       for (const [name, prop] of Object.entries(props)) {
         if (!prop.internal && prop.type === "font") {
@@ -1524,7 +1502,7 @@
           fieldType = "metricfont";
           defaultValue = {
             fontData: widgetState.metricFontData[fieldId] || {
-              family: "Inter", weight: "400", subset: "auto"
+              family: "Inter", weight: "400", style: "normal", subset: "auto"
             }
           };
           break;
@@ -1625,32 +1603,6 @@
       return groups;
     }
 
-    function addReferencedFontFields(fields, groups) {
-      const fontAssets = Object.values(widgetState.referencedFontAssets);
-      if (fontAssets.length === 0) return;
-
-      const fontFieldIds = [];
-      for (const { fieldId, assetName } of fontAssets) {
-        const displayName = assetName.replace(/\.[^.]+$/, "");
-        const stored = widgetState.metricFontData[fieldId];
-        const defaultValue = stored
-          ? { fontData: stored }
-          : { fontData: { family: parseFontFamilyFromAsset(assetName), weight: "400", subset: "auto" } };
-
-        fields.push({ id: fieldId, type: "metricfont", title: displayName, defaultValue });
-        fontFieldIds.push(fieldId);
-      }
-
-      groups.push({
-        id: "rivefontgroup",
-        title: "Fonts",
-        width: "double",
-        toolTip: "Font overrides for referenced text assets in the Rive file.",
-        activeId: "",
-        childIds: fontFieldIds,
-      });
-    }
-
     function addReferencedAudioFields(fields, groups) {
       const audioAssets = Object.values(widgetState.referencedAudioAssets);
       if (audioAssets.length === 0) return;
@@ -1686,18 +1638,16 @@
       ];
       const rows = [...configurationFields, ...uiModel.fields].map(field => {
         const prop = propertiesById.get(field.id);
-        const fontAsset = widgetState.referencedFontAssets[field.id];
         const audioAsset = widgetState.referencedAudioAssets[field.id];
-        const asset = fontAsset || audioAsset;
         return {
           "Field ID": field.id,
-          "Rive type": prop ? prop.type : fontAsset ? "font" : audioAsset ? "audio" : "—",
+          "Rive type": prop ? prop.type : audioAsset ? "audio" : "—",
           "Singular control": field.type,
           "Scope": prop
             ? (prop.isGlobal ? (prop.parentPath ? "Global / nested" : "Global") : prop.parentPath ? "Nested" : "Artboard")
-            : fontAsset ? "Referenced font" : audioAsset ? "Referenced audio" : "Widget",
+            : audioAsset ? "Referenced audio" : "Widget",
           "View Model": prop ? (prop.globalViewModelName || prop.rootVMName || widgetState.defaultVMName || "—") : "—",
-          "Property / asset": prop ? (prop.path || prop.propertyName || field.title) : asset ? asset.assetName : field.title,
+          "Property / asset": prop ? (prop.path || prop.propertyName || field.title) : audioAsset ? audioAsset.assetName : field.title,
         };
       });
       // Compare metadata only: changing values or reloading the same inventory is quiet.
@@ -1759,7 +1709,6 @@
       }
 
       const groups = buildGroups(availableArtboards, globalGroupedProperties, groupedProperties, viewModelParentInfo);
-      addReferencedFontFields(fields, groups);
       addReferencedAudioFields(fields, groups);
       const uiModel = { fields, groups };
       SingularWidget.setCustomWidgetUI(uiModel);
@@ -1799,17 +1748,10 @@
             // Let Rive handle hosted (CDN) and embedded assets
             if ((asset.cdnUuid != null ? asset.cdnUuid.length : 0) > 0 || (bytes != null ? bytes.length : 0) > 0) return false;
 
-            if (asset.isFont) {
-              const fieldId = fontAssetFieldId(asset.name);
-              if (!registerReferencedAsset(widgetState.referencedFontAssets, fieldId, asset)) return false;
-              // Start fetching immediately if font data is already available
-              fetchAndApplyFont(fieldId);
-              return true;
-            }
-
+            // Font assets are owned by Rive. Singular only overrides VM font properties.
             if (asset.isAudio) {
               const fieldId = audioAssetFieldId(asset.name);
-              if (!registerReferencedAsset(widgetState.referencedAudioAssets, fieldId, asset)) return false;
+              if (!registerReferencedAudioAsset(fieldId, asset)) return false;
               const rawUrl = widgetState.audioAssetUrls[fieldId];
               const cached = rawUrl ? audioDecodedCache[normalizeAudioUrl(rawUrl)] : null;
               if (cached) {
@@ -1902,7 +1844,7 @@
       };
 
       if (widgetState.artboardName) riveConfig.artboard = widgetState.artboardName;
-      if (widgetState.stateMachineName) riveConfig.stateMachines = widgetState.stateMachineName;
+      if (widgetState.stateMachineName) riveConfig.stateMachine = widgetState.stateMachineName;
       instance = new rive.Rive(riveConfig);
       widgetState.r = instance;
     }
@@ -1911,7 +1853,6 @@
       widgetState._loadGen = (widgetState._loadGen || 0) + 1;
       widgetState.riveReady = false;
       document.getElementById("canvas").classList.remove("ready");
-      widgetState.referencedFontAssets = Object.create(null);
       widgetState.dataBoundFontProperties = Object.create(null);
       widgetState.referencedAudioAssets = Object.create(null);
       if (widgetState.r) { try { widgetState.r.cleanup(); } catch {} widgetState.r = null; }
@@ -1968,21 +1909,18 @@
       const changedFontIds = [];
       for (const [key, value] of Object.entries(json)) {
         if (propertyTypes.has(key) && propertyTypes.get(key) !== "font") continue;
-        if (!widgetState.referencedFontAssets[key] && !widgetState.dataBoundFontProperties[key]) continue;
+        if (!widgetState.dataBoundFontProperties[key]) continue;
         var _fontDataRaw = value != null ? value.fontData : undefined; const fontData = _fontDataRaw != null ? _fontDataRaw : value;
         if (!fontData || typeof fontData.family !== "string" || !fontData.family) continue;
-        const incoming = {
-          family: fontData.family,
-          weight: String(fontData.weight != null ? fontData.weight : "400"),
-          subset: fontData.subset != null ? fontData.subset : "auto",
-        };
+        const incoming = normalizeMetricFontData(fontData);
         const existing = widgetState.metricFontData[key];
         const changed = !existing ||
           existing.family !== incoming.family ||
           existing.weight !== incoming.weight ||
+          existing.style !== incoming.style ||
           existing.subset !== incoming.subset;
         widgetState.metricFontData[key] = incoming;
-        if (changed && (widgetState.referencedFontAssets[key] || widgetState.dataBoundFontProperties[key])) {
+        if (changed) {
           fontDataChanged = true;
           changedFontIds.push(key);
         }

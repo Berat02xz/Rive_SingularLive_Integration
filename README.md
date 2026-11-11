@@ -17,7 +17,7 @@ The goal is to enable seamless use of `.riv` files as live, data-driven overlays
 - **Nested ViewModel Support** – Handles complex Rive files with nested ViewModels and maintains property hierarchy
 - **Global ViewModel Support** – Exposes file-wide Global ViewModel properties as top-level Singular control groups
 - **Audio Asset Support** – Play audio files through Rive audio assets exported as reference type
-- **Font Support** – Render custom fonts using MetricFonts and Google Fonts integration
+- **View Model Font Support** – Change font family, weight, and normal/italic style using Singular MetricFont controls and Google Fonts
 
 
 ![Gif](https://github.com/Berat02xz/Rive_SingularLive_Integration/blob/main/zMisc/rive2.gif)
@@ -82,6 +82,16 @@ The goal is to enable seamless use of `.riv` files as live, data-driven overlays
 
 ### V9
 - **Changed field id's of fonts and audio** The `rivefontprop`, `rivefont`, and `riveaudio` prefixes have been removed. Use the new IDs shown in the console table.
+- **Runtime** WebGL2 and Canvas use Rive `2.50.0`.
+- **State machine API:** Use Rive's singular `stateMachine` constructor parameter instead of the deprecated `stateMachines`. Initial machine discovery is unchanged; its default-state-machine warning and the runtime's ScriptProcessorNode warning may still appear.
+- **Field IDs:** Replaced property hash suffixes with deterministic numeric suffixes starting at `2`, while preserving natural numeric names and reserved configuration/audio IDs. Colliding global properties now remain available.
+- **Fonts:** Removed legacy referenced-font controls and asset override routing; retained View Model fonts and missing-character fallback.
+- **Italic:** Preserve MetricFont style through change detection, caching, API/GitHub font selection, generated controls, and reloads. Unavailable italic fonts keep the current font and produce a console warning.
+- **Compatibility:** Reconnect old hash-based field targets to the IDs shown in the console table, and move referenced-font controls to View Model Font properties. The existing `2.50.0` runtime pin is retained.
+
+## Tests
+
+All regression tests, their harness, and fixtures are in [tests/widget.test.mjs](tests/widget.test.mjs), grouped by feature. Run `npm test` or `npm run test:coverage` from the repository root. GitHub Actions runs the same coverage command on Node 24 / Ubuntu for pushes and pull requests; no dependency installation is needed. See [tests/README.md](tests/README.md) for coverage requirements and release checks.
 
 ---
 

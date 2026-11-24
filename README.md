@@ -82,7 +82,7 @@ The goal is to enable seamless use of `.riv` files as live, data-driven overlays
 
 ### V9
 - **Changed field id's of fonts and audio** The `rivefontprop`, `rivefont`, and `riveaudio` prefixes have been removed. Use the new IDs shown in the console table.
-- **Runtime** WebGL2 and Canvas use Rive `2.50.0`.
+- **Runtime** WebGL2 and Canvas use Rive `2.55.0`.
 - **State machine API:** Use Rive's singular `stateMachine` constructor parameter instead of the deprecated `stateMachines`. Initial machine discovery is unchanged; its default-state-machine warning and the runtime's ScriptProcessorNode warning may still appear.
 - **Field IDs:** Replaced property hash suffixes with deterministic numeric suffixes starting at `2`, while preserving natural numeric names and reserved configuration/audio IDs. Colliding global properties now remain available.
 - **Fonts:** Removed legacy referenced-font controls and asset override routing; retained View Model fonts and missing-character fallback.

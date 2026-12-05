@@ -22,6 +22,7 @@ const exposed = [
   'normalizeScalarValue', 'updateDynamicProperties', 'onSingularValue', 'onSingularButtonClicked',
   'generateUIModel', 'handleImageUpdate', 'applyImageProperty', 'initializeRive', 'reloadRive',
   'toggleRiveRuntime', 'resizeCanvas', 'ensureFPSCounter',
+  'normalizeImageFramePayload', 'defaultImageFramePayload', 'computeImageFrameLayout', 'parseSingularSvgSize',
 ];
 
 // Each test executes the complete shipped script in a fresh browser/SDK sandbox.
@@ -499,8 +500,230 @@ describe('Fonts, audio, and images', () => {
 
   test('images: empty values keep the authored image without fetching or playing', async () => {
     const {x, prop, accessor, authored} = imageFixture();
-    for (const value of ['', null, undefined]) await x.api.handleImageUpdate('photo', prop, value);
+    for (const value of ['', null, undefined, {url: ''}, {url: '', zoom: 2}]) {
+      await x.api.handleImageUpdate('photo', prop, value);
+    }
     assert.equal(accessor.value, authored); assert.equal(x.plays.length, 0); assert.equal(x.warnings.length, 0);
+  });
+
+  function installImageFrameMocks(x, {
+    naturalWidth = 800, naturalHeight = 600, failImageLoad = false,
+    failContext = false, failTileContext = false, failToBlob = false,
+    legacyBlob = false, failFileReader = false, bakedBytes = [42, 43],
+  } = {}) {
+    const canvases = [], revoked = [], createdUrls = [];
+    let nextUrlId = 0;
+    x.context.Blob = class MockBlob {
+      constructor(parts, opts) {this.parts = parts; this.type = opts?.type || '';}
+    };
+    x.context.URL = {
+      createObjectURL(blob) {const id = `blob:${++nextUrlId}`; createdUrls.push({id, blob}); return id;},
+      revokeObjectURL(id) {revoked.push(id);},
+    };
+    x.context.Image = class MockImage {
+      set src(value) {
+        this._src = value;
+        queueMicrotask(() => {
+          if (failImageLoad) {this.onerror?.(new Error('decode error')); return;}
+          this.naturalWidth = naturalWidth;
+          this.naturalHeight = naturalHeight;
+          this.onload?.();
+        });
+      }
+    };
+    x.context.FileReader = class MockFileReader {
+      readAsArrayBuffer(blob) {
+        queueMicrotask(() => {
+          if (failFileReader) {this.error = new Error('reader fail'); this.onerror?.(); return;}
+          this.result = Uint8Array.from(blob.bytes).buffer;
+          this.onload?.();
+        });
+      }
+    };
+    const origCreateElement = x.context.document.createElement;
+    x.context.document.createElement = tagName => {
+      if (tagName !== 'canvas') return origCreateElement(tagName);
+      const ops = [];
+      const canvasIndex = canvases.length;
+      const canvas = {
+        tagName: 'canvas', width: 0, height: 0, ops,
+        getContext(kind) {
+          assert.equal(kind, '2d');
+          if (canvasIndex === 0 && failContext) return null;
+          if (canvasIndex > 0 && failTileContext) return null;
+          return {
+            set fillStyle(value) {ops.push(['fillStyle', value]);},
+            save() {ops.push(['save']);},
+            restore() {ops.push(['restore']);},
+            translate(tx, ty) {ops.push(['translate', tx, ty]);},
+            scale(sx, sy) {ops.push(['scale', sx, sy]);},
+            drawImage(img, ...args) {ops.push(['drawImage', ...args]);},
+            createPattern(tile, repetition) {ops.push(['createPattern', tile.width, tile.height, repetition]); return {tile, repetition};},
+            fillRect(rx, ry, rw, rh) {ops.push(['fillRect', rx, ry, rw, rh]);},
+          };
+        },
+        toBlob(cb, mime) {
+          ops.push(['toBlob', mime]);
+          if (failToBlob) {cb(null); return;}
+          const blob = legacyBlob
+            ? {bytes: bakedBytes}
+            : {arrayBuffer: async () => Uint8Array.from(bakedBytes).buffer};
+          cb(blob);
+        },
+      };
+      canvases.push(canvas);
+      return canvas;
+    };
+    return {canvases, revoked, createdUrls};
+  }
+
+  test('imageframe: payload normalization clamps zoom, validates mode, and handles legacy and invalid inputs', () => {
+    const {api} = createHarness();
+    assert.deepEqual(plain(api.normalizeImageFramePayload(null)), {
+      url: '', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'cover',
+    });
+    assert.deepEqual(plain(api.normalizeImageFramePayload(42)), {
+      url: '', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'cover',
+    });
+    assert.deepEqual(plain(api.normalizeImageFramePayload('//media.test/a.png', {mode: 'contain'})), {
+      url: 'https://media.test/a.png', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'contain',
+    });
+    assert.deepEqual(plain(api.normalizeImageFramePayload({
+      url: 'media.test/b.png', zoom: 99, offsetX: 0.25, offsetY: NaN, repeat: true, flipX: 1, flipY: true, mode: 'bad',
+    }, {mode: 'invalid'})), {
+      url: 'https://media.test/b.png', zoom: 8, offsetX: 0.25, offsetY: 0, repeat: true, flipX: false, flipY: true, mode: 'cover',
+    });
+    assert.equal(api.normalizeImageFramePayload({url: 'https://a.test/x.png', zoom: 0.01}).zoom, 0.1);
+    assert.equal(api.defaultImageFramePayload(123).url, '');
+  });
+
+  test('imageframe: computeImageFrameLayout matches cover, contain, stretch, zoom, and offsets', () => {
+    const {api} = createHarness();
+    assert.equal(api.computeImageFrameLayout({boxWidth: 0, boxHeight: 100, imageWidth: 100, imageHeight: 100}), null);
+    const cover = api.computeImageFrameLayout({boxWidth: 160, boxHeight: 90, imageWidth: 100, imageHeight: 100, mode: 'cover', zoom: 2, offsetX: 0.1, offsetY: -0.2});
+    assert.deepEqual(plain(cover.frame), {left: 0, top: 0, width: 160, height: 90});
+    assert.equal(cover.image.width, 320); assert.equal(cover.image.height, 320);
+    assert.equal(cover.image.left, (160 - 320) / 2 + 16);
+    assert.equal(cover.image.top, (90 - 320) / 2 - 18);
+    const contain = api.computeImageFrameLayout({boxWidth: 160, boxHeight: 90, imageWidth: 100, imageHeight: 100, mode: 'contain'});
+    assert.equal(contain.image.width, 90); assert.equal(contain.image.height, 90);
+    const stretch = api.computeImageFrameLayout({boxWidth: 160, boxHeight: 90, imageWidth: 100, imageHeight: 100, mode: 'stretch', zoom: 'bad'});
+    assert.equal(stretch.image.width, 160); assert.equal(stretch.image.height, 90);
+  });
+
+  test('imageframe: default payload uses fast path; framing bakes on canvas, caches source, and resets without refetch', async () => {
+    const {x, prop, accessor} = imageFixture();
+    const mocks = installImageFrameMocks(x, {naturalWidth: 1600, naturalHeight: 900, bakedBytes: [9, 8]});
+    let fetches = 0, unreffed = 0;
+    x.context.fetch = async () => {fetches++; return {ok: true, headers: {get: () => 'image/png'}, arrayBuffer: async () => Uint8Array.of(5, 6).buffer};};
+    x.fontRuntime.decodeImage = async bytes => ({bytes: [...bytes], unref() {unreffed++;}});
+
+    // Untouched default payload takes fast path (no canvas created)
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'cover'});
+    assert.equal(fetches, 1); assert.equal(mocks.canvases.length, 0);
+    assert.deepEqual(accessor.value.bytes, [5, 6]); assert.equal(unreffed, 1);
+
+    // Zoom + offset + mode triggers canvas bake and caches source image
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', zoom: 2, offsetX: 0.25, offsetY: -0.1, mode: 'contain'});
+    assert.equal(fetches, 2); assert.equal(mocks.canvases.length, 1);
+    assert.equal(mocks.canvases[0].width, 1600); assert.equal(mocks.canvases[0].height, 900);
+    assert.equal(mocks.revoked.length, 1);
+    assert.deepEqual(accessor.value.bytes, [9, 8]);
+
+    // Second framing edit on the same URL reuses cached source without fetching
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', zoom: 1.5, mode: 'stretch'});
+    assert.equal(fetches, 2); assert.equal(mocks.canvases.length, 2);
+
+    // Resetting back to default framing reuses cached source bytes without fetching or baking
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'cover'});
+    assert.equal(fetches, 2); assert.equal(mocks.canvases.length, 2);
+    assert.deepEqual(accessor.value.bytes, [5, 6]);
+
+    // Switching to a new URL clears the cached source image
+    await x.api.handleImageUpdate('photo', prop, 'https://media.test/b.png');
+    assert.equal(fetches, 3); assert.equal(prop.cachedSourceUrl, null);
+  });
+
+  test('imageframe: pure flip preserves source aspect; repeat tiles with pattern; flip+zoom uses framing aspect', async () => {
+    const {x, prop} = imageFixture();
+    const mocks = installImageFrameMocks(x, {naturalWidth: 500, naturalHeight: 500});
+    x.context.fetch = async () => bytesResponse([1]);
+    x.fontRuntime.decodeImage = async () => ({});
+
+    // Pure flipX keeps 500x500 source dimensions instead of cropping to 16:9
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/logo.png', flipX: true});
+    assert.equal(mocks.canvases[0].width, 500); assert.equal(mocks.canvases[0].height, 500);
+    assert.deepEqual(mocks.canvases[0].ops.slice(0, 3), [['save'], ['translate', 500, 0], ['scale', -1, 1]]);
+
+    // FlipY + repeat tiles via createPattern on a 16:9 frame
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/logo.png', repeat: true, flipY: true, zoom: 0.5});
+    const repeatCanvas = mocks.canvases[1];
+    assert.equal(repeatCanvas.width, 500); assert.equal(repeatCanvas.height, Math.round(500 / (16 / 9)));
+    assert.ok(repeatCanvas.ops.some(op => op[0] === 'scale' && op[1] === 1 && op[2] === -1));
+    assert.ok(repeatCanvas.ops.some(op => op[0] === 'createPattern' && op[3] === 'repeat'));
+    assert.ok(repeatCanvas.ops.some(op => op[0] === 'fillRect'));
+    // Large source images are capped at 1920px on the baked canvas
+    const big = imageFixture();
+    const bigMocks = installImageFrameMocks(big.x, {naturalWidth: 4000, naturalHeight: 3000});
+    big.x.context.fetch = async () => bytesResponse([1]);
+    big.x.fontRuntime.decodeImage = async () => ({});
+    await big.x.api.handleImageUpdate('photo', big.prop, {url: 'https://media.test/big.png', zoom: 1.2});
+    assert.equal(bigMocks.canvases[0].width, 1920); assert.equal(bigMocks.canvases[0].height, 1080);
+  });
+
+  test('imageframe: Singular SVG zero natural dimensions fall back to _w...h... URL size and CEF 75 FileReader works', async () => {
+    const {x, prop, accessor} = imageFixture();
+    const mocks = installImageFrameMocks(x, {naturalWidth: 0, naturalHeight: 0, legacyBlob: true, bakedBytes: [77, 88]});
+    x.context.fetch = async () => bytesResponse([1]);
+    x.fontRuntime.decodeImage = async bytes => ({bytes: [...bytes]});
+
+    assert.equal(x.api.parseSingularSvgSize('https://other.test/a_w100h50.svg'), null);
+    assert.equal(x.api.parseSingularSvgSize('https://assets.singular.live/a.svg'), null);
+    assert.equal(x.api.parseSingularSvgSize('https://assets.singular.live/a_w0h50.svg'), null);
+    assert.equal(x.api.parseSingularSvgSize('https://assets.singular.live/a_w100h0.svg'), null);
+
+    await x.api.handleImageUpdate('photo', prop, {url: 'https://assets.singular.live/icon_w400h200.svg', flipX: true});
+    assert.equal(mocks.canvases[0].width, 400); assert.equal(mocks.canvases[0].height, 200);
+    assert.deepEqual(accessor.value.bytes, [77, 88]);
+  });
+
+  for (const [label, opts] of [
+    ['image load error', {failImageLoad: true}],
+    ['zero dimensions', {naturalWidth: 0, naturalHeight: 0}],
+    ['missing 2d context', {failContext: true}],
+    ['missing tile context', {failTileContext: true}],
+    ['toBlob failure', {failToBlob: true}],
+    ['FileReader failure', {legacyBlob: true, failFileReader: true}],
+  ]) {
+    test(`imageframe: ${label} preserves previous image and permits retry`, async () => {
+      const {x, prop, accessor, authored} = imageFixture();
+      installImageFrameMocks(x, opts);
+      x.context.fetch = async () => bytesResponse([1]);
+      x.fontRuntime.decodeImage = async () => ({ok: true});
+      await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', repeat: true, zoom: 1.5});
+      assert.equal(accessor.value, authored);
+      assert.equal(x.warnings.length, 1);
+
+      installImageFrameMocks(x, {naturalWidth: 640, naturalHeight: 360});
+      await x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', repeat: true, zoom: 1.5});
+      assert.deepEqual(accessor.value, {ok: true});
+    });
+  }
+
+  test('imageframe: stale bake generation or runtime swap cancels without applying and unrefs late decode', async () => {
+    const {x, prop, accessor, authored} = imageFixture();
+    const fetchGate = deferred();
+    let unreffed = 0;
+    installImageFrameMocks(x, {naturalWidth: 400, naturalHeight: 400});
+    x.context.fetch = () => fetchGate.promise;
+    x.fontRuntime.decodeImage = async () => ({unref() {unreffed++;}});
+
+    const pending = x.api.handleImageUpdate('photo', prop, {url: 'https://media.test/a.png', zoom: 2});
+    x.api.widgetState.r = {};
+    fetchGate.resolve(bytesResponse([1]));
+    await pending;
+    assert.equal(accessor.value, authored);
+    assert.equal(unreffed, 0);
   });
 
   test('JSON images: initial assignment fills both slots; a change fills previous/new slots and fires the fade trigger', async () => {
@@ -649,7 +872,7 @@ describe('Controls and property catalog', () => {
     ['string', field('string', '0012'), 'text', '0012'],
     ['number', field('number', 12.5), 'number', 12.5],
     ['boolean', field('boolean', false), 'checkbox', false],
-    ['image', field('image', {}), 'image', ''],
+    ['image', field('image', {}), 'imageframe', {url: '', zoom: 1, offsetX: 0, offsetY: 0, repeat: false, flipX: false, flipY: false, mode: 'cover'}],
     ['font', field('font', {}), 'metricfont', {fontData: {family: 'Inter', weight: '400', style: 'normal', subset: 'auto'}}],
     ['color', field('color', 0x80123456), 'color', {r: 18, g: 52, b: 86, a: 128 / 255}],
     ['trigger', {type: 'trigger', accessor: {trigger() {}}}, 'button', ''],

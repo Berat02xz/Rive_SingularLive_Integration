@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html>
   <head>
     <style>
@@ -151,17 +151,248 @@
 
     const instanceImageStates = new WeakMap();
     const instanceNestedModels = new WeakMap();
+
+    const IMAGE_FRAME_FIELD_TYPE = "imageframe";
+    const IMAGE_FRAME_MODES = ["cover", "contain", "stretch"];
+    const DEFAULT_IMAGE_FRAME_MODE = "cover";
+    const DEFAULT_FRAMING_ASPECT = 16 / 9;
+    const MIN_IMAGE_FRAME_ZOOM = 0.1;
+    const MAX_IMAGE_FRAME_ZOOM = 8;
+    const MAX_IMAGE_FRAME_BAKE_DIM = 1920;
+
+    function isFiniteNumber(value) {
+      return typeof value === "number" && isFinite(value);
+    }
+
+    function clampNumber(value, min, max) {
+      if (value < min) return min;
+      if (value > max) return max;
+      return value;
+    }
+
+    function normalizeImageFrameMode(mode, fallbackMode) {
+      const fallback = IMAGE_FRAME_MODES.indexOf(fallbackMode) !== -1
+        ? fallbackMode
+        : DEFAULT_IMAGE_FRAME_MODE;
+      return IMAGE_FRAME_MODES.indexOf(mode) !== -1 ? mode : fallback;
+    }
+
+    function normalizeImageFramePayload(value, defaults) {
+      const defaultMode = normalizeImageFrameMode(defaults && defaults.mode, DEFAULT_IMAGE_FRAME_MODE);
+      const payload = {
+        url: "",
+        zoom: 1,
+        offsetX: 0,
+        offsetY: 0,
+        repeat: false,
+        flipX: false,
+        flipY: false,
+        mode: defaultMode,
+      };
+      if (value === null || value === undefined) return payload;
+      if (typeof value === "string") {
+        payload.url = value ? normalizeImageUrl(value) : "";
+        return payload;
+      }
+      if (typeof value !== "object") return payload;
+      if (typeof value.url === "string" && value.url) {
+        payload.url = normalizeImageUrl(value.url);
+      }
+      payload.zoom = isFiniteNumber(value.zoom) ? clampNumber(value.zoom, MIN_IMAGE_FRAME_ZOOM, MAX_IMAGE_FRAME_ZOOM) : 1;
+      payload.offsetX = isFiniteNumber(value.offsetX) ? value.offsetX : 0;
+      payload.offsetY = isFiniteNumber(value.offsetY) ? value.offsetY : 0;
+      payload.repeat = value.repeat === true;
+      payload.flipX = value.flipX === true;
+      payload.flipY = value.flipY === true;
+      payload.mode = normalizeImageFrameMode(value.mode, defaultMode);
+      return payload;
+    }
+
+    function defaultImageFramePayload(url, mode) {
+      return normalizeImageFramePayload({ url: typeof url === "string" ? url : "" }, { mode });
+    }
+
+    function computeImageFrameLayout(options) {
+      const { boxWidth, boxHeight, imageWidth, imageHeight } = options;
+      if (!(boxWidth > 0) || !(boxHeight > 0) || !(imageWidth > 0) || !(imageHeight > 0)) {
+        return null;
+      }
+      const mode = normalizeImageFrameMode(options.mode);
+      const zoom = isFiniteNumber(options.zoom)
+        ? clampNumber(options.zoom, MIN_IMAGE_FRAME_ZOOM, MAX_IMAGE_FRAME_ZOOM)
+        : 1;
+      const scale = (mode === "cover" ? Math.max : Math.min)(boxWidth / imageWidth, boxHeight / imageHeight);
+      const width = zoom * (mode === "stretch" ? boxWidth : imageWidth * scale);
+      const height = zoom * (mode === "stretch" ? boxHeight : imageHeight * scale);
+      return {
+        frame: { left: 0, top: 0, width: boxWidth, height: boxHeight },
+        image: {
+          left: (boxWidth - width) / 2 + (options.offsetX || 0) * boxWidth,
+          top: (boxHeight - height) / 2 + (options.offsetY || 0) * boxHeight,
+          width,
+          height,
+        },
+      };
+    }
+
+    function needsImageFrameTransform(payload) {
+      return payload.zoom !== 1 ||
+        payload.offsetX !== 0 ||
+        payload.offsetY !== 0 ||
+        payload.repeat === true ||
+        payload.flipX === true ||
+        payload.flipY === true ||
+        payload.mode !== DEFAULT_IMAGE_FRAME_MODE;
+    }
+
+    function parseSingularSvgSize(src) {
+      if (typeof src !== "string" || src.indexOf("assets.singular.live") === -1 || src.indexOf(".svg") === -1) {
+        return null;
+      }
+      const wIndex = src.lastIndexOf("_w");
+      if (wIndex === -1) return null;
+      const sizeString = src.slice(wIndex + 2);
+      const width = parseInt(sizeString, 10);
+      const hIndex = sizeString.indexOf("h");
+      if (!Number.isInteger(width) || width <= 0 || hIndex === -1) return null;
+      const height = parseInt(sizeString.slice(hIndex + 1), 10);
+      if (!Number.isInteger(height) || height <= 0) return null;
+      return { width, height };
+    }
+
+    function computeBakeBoxSize(imageWidth, imageHeight, useSourceDimensions) {
+      if (useSourceDimensions) {
+        const scale = Math.min(1, MAX_IMAGE_FRAME_BAKE_DIM / Math.max(imageWidth, imageHeight));
+        return {
+          width: Math.max(1, Math.round(imageWidth * scale)),
+          height: Math.max(1, Math.round(imageHeight * scale)),
+        };
+      }
+      const maxEdge = Math.min(Math.max(imageWidth, imageHeight), MAX_IMAGE_FRAME_BAKE_DIM);
+      return {
+        width: Math.max(1, Math.round(maxEdge)),
+        height: Math.max(1, Math.round(maxEdge / DEFAULT_FRAMING_ASPECT)),
+      };
+    }
+
+    function blobToUint8Array(blob) {
+      if (typeof blob.arrayBuffer === "function") {
+        return blob.arrayBuffer().then(buf => new Uint8Array(buf));
+      }
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(new Uint8Array(reader.result));
+        reader.onerror = () => reject(reader.error || new Error("Failed to read encoded image blob"));
+        reader.readAsArrayBuffer(blob);
+      });
+    }
+
+    async function fetchSourceImage(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Image request failed: HTTP ${res.status}`);
+      const contentType = res.headers && typeof res.headers.get === "function"
+        ? (res.headers.get("content-type") || "")
+        : "";
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      const blob = new Blob([bytes], contentType ? { type: contentType } : undefined);
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const element = new Image();
+          element.onload = () => resolve(element);
+          element.onerror = () => reject(new Error("Browser could not decode source image"));
+          element.src = objectUrl;
+        });
+        let width = img.naturalWidth || img.width || 0;
+        let height = img.naturalHeight || img.height || 0;
+        if (width === 0 || height === 0) {
+          const svgSize = parseSingularSvgSize(url);
+          if (svgSize) {
+            width = svgSize.width;
+            height = svgSize.height;
+          }
+        }
+        if (!(width > 0) || !(height > 0)) {
+          throw new Error("Source image has invalid dimensions");
+        }
+        return { img, width, height, bytes };
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+
+    async function bakeImageFrameToBytes(source, payload) {
+      const pureFlipOnly =
+        payload.zoom === 1 &&
+        payload.offsetX === 0 &&
+        payload.offsetY === 0 &&
+        !payload.repeat &&
+        payload.mode === DEFAULT_IMAGE_FRAME_MODE &&
+        (payload.flipX || payload.flipY);
+      const box = computeBakeBoxSize(source.width, source.height, pureFlipOnly);
+      const layout = computeImageFrameLayout({
+        boxWidth: box.width,
+        boxHeight: box.height,
+        imageWidth: source.width,
+        imageHeight: source.height,
+        zoom: payload.zoom,
+        offsetX: payload.offsetX,
+        offsetY: payload.offsetY,
+        mode: payload.mode,
+      });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = box.width;
+      canvas.height = box.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas 2D context unavailable");
+
+      ctx.save();
+      if (payload.flipX || payload.flipY) {
+        ctx.translate(payload.flipX ? box.width : 0, payload.flipY ? box.height : 0);
+        ctx.scale(payload.flipX ? -1 : 1, payload.flipY ? -1 : 1);
+      }
+
+      const { left, top, width, height } = layout.image;
+      if (payload.repeat) {
+        const tileCanvas = document.createElement("canvas");
+        tileCanvas.width = Math.max(1, Math.round(width));
+        tileCanvas.height = Math.max(1, Math.round(height));
+        const tileCtx = tileCanvas.getContext("2d");
+        if (!tileCtx) throw new Error("Canvas 2D context unavailable");
+        tileCtx.drawImage(source.img, 0, 0, tileCanvas.width, tileCanvas.height);
+        const pattern = ctx.createPattern(tileCanvas, "repeat");
+        ctx.translate(left, top);
+        ctx.fillStyle = pattern;
+        ctx.fillRect(-left, -top, box.width, box.height);
+      } else {
+        ctx.drawImage(source.img, left, top, width, height);
+      }
+      ctx.restore();
+
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => {
+          if (result) resolve(result);
+          else reject(new Error("Canvas image encoding failed"));
+        }, "image/png");
+      });
+      return blobToUint8Array(blob);
+    }
+
     function normalizeImageUrl(url) {
       if (url.startsWith("//")) return "https:" + url;
       if (!/^(https?:|data:)/.test(url)) return "https://" + url;
       return url;
     }
+    async function decodeImageFromBytes(bytes, runtime = window.rive) {
+      const image = await runtime.decodeImage(bytes);
+      if (!image) throw new Error("Rive could not decode the image");
+      return image;
+    }
     async function decodeImageFromUrl(url, runtime = window.rive) {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`Image request failed: HTTP ${res.status}`);
-      const image = await runtime.decodeImage(new Uint8Array(await res.arrayBuffer()));
-      if (!image) throw new Error("Rive could not decode the image");
-      return image;
+      return decodeImageFromBytes(new Uint8Array(await res.arrayBuffer()), runtime);
     }
 
     function resumeAfterPropertyUpdate(instance) {
@@ -985,33 +1216,78 @@
       if (normalized !== prop.accessor.value) prop.accessor.value = normalized;
     }
 
-    function handleImageUpdate(name, prop, imageUrl) {
-      if (!imageUrl || imageUrl === "") return;
-      imageUrl = normalizeImageUrl(imageUrl);
-      if (prop.pendingImageUrl === imageUrl) return;
+    function handleImageUpdate(name, prop, rawValue) {
+      const payload = normalizeImageFramePayload(rawValue);
+      if (!payload.url) return;
+      const imageUrl = payload.url;
+      const signature = JSON.stringify(payload);
+      if (prop.pendingImageSignature === signature) return;
       const requestGeneration = (prop.imageRequestGeneration || 0) + 1;
       prop.imageRequestGeneration = requestGeneration;
+      prop.pendingImageSignature = signature;
       prop.pendingImageUrl = imageUrl;
-      // A return to the applied URL must also cancel a pending different URL.
-      if (prop.currentImageUrl === imageUrl) {
+      // A return to the applied payload must also cancel a pending different one.
+      if (prop.currentImageSignature === signature) {
+        prop.pendingImageSignature = null;
         prop.pendingImageUrl = null;
         return;
       }
       const instance = widgetState.r;
       const runtime = window.rive;
+      const transformRequired = needsImageFrameTransform(payload);
+      if (prop.cachedSourceUrl && prop.cachedSourceUrl !== imageUrl) {
+        prop.cachedSourceUrl = null;
+        prop.cachedSourcePromise = null;
+      }
+      let sourcePromise = null;
+      if (transformRequired) {
+        if (prop.cachedSourceUrl !== imageUrl || !prop.cachedSourcePromise) {
+          prop.cachedSourceUrl = imageUrl;
+          prop.cachedSourcePromise = fetchSourceImage(imageUrl);
+          prop.cachedSourcePromise.catch(() => {
+            if (prop.cachedSourceUrl === imageUrl) {
+              prop.cachedSourceUrl = null;
+              prop.cachedSourcePromise = null;
+            }
+          });
+        }
+        sourcePromise = prop.cachedSourcePromise;
+      } else if (prop.cachedSourceUrl === imageUrl && prop.cachedSourcePromise) {
+        sourcePromise = prop.cachedSourcePromise;
+      }
       return (async () => {
+        let image = null;
         try {
-          const image = await decodeImageFromUrl(imageUrl, runtime);
+          if (transformRequired) {
+            const source = await sourcePromise;
+            if (instance !== widgetState.r || requestGeneration !== prop.imageRequestGeneration) return;
+            const bakedBytes = await bakeImageFrameToBytes(source, payload);
+            if (instance !== widgetState.r || requestGeneration !== prop.imageRequestGeneration) return;
+            image = await decodeImageFromBytes(bakedBytes, runtime);
+          } else if (sourcePromise) {
+            const source = await sourcePromise;
+            if (instance !== widgetState.r || requestGeneration !== prop.imageRequestGeneration) return;
+            image = await decodeImageFromBytes(source.bytes.slice(), runtime);
+          } else {
+            image = await decodeImageFromUrl(imageUrl, runtime);
+          }
           if (instance !== widgetState.r || requestGeneration !== prop.imageRequestGeneration) return;
           prop.accessor.value = image;
           prop.currentImageUrl = imageUrl;
+          prop.currentImageSignature = signature;
           resumeAfterPropertyUpdate(instance);
         } catch (error) {
           if (instance === widgetState.r && requestGeneration === prop.imageRequestGeneration) {
             console.warn("[RiveWidget] image apply failed:", { name, path: prop.path, error });
           }
         } finally {
-          if (requestGeneration === prop.imageRequestGeneration) prop.pendingImageUrl = null;
+          if (image && typeof image.unref === "function") {
+            try { image.unref(); } catch {}
+          }
+          if (requestGeneration === prop.imageRequestGeneration) {
+            prop.pendingImageSignature = null;
+            prop.pendingImageUrl = null;
+          }
         }
       })();
     }
@@ -1497,7 +1773,10 @@
         case "string":   fieldType = "text";     defaultValue = prop.accessor.value != null ? prop.accessor.value : ""; break;
         case "number":   fieldType = "number";   defaultValue = prop.accessor.value != null ? prop.accessor.value : 0; break;
         case "boolean":  fieldType = "checkbox"; defaultValue = prop.accessor.value != null ? prop.accessor.value : false; break;
-        case "image":    fieldType = "image"; break;
+        case "image":
+          fieldType = IMAGE_FRAME_FIELD_TYPE;
+          defaultValue = defaultImageFramePayload("");
+          break;
         case "font":
           fieldType = "metricfont";
           defaultValue = {
